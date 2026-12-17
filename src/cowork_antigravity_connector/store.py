@@ -121,6 +121,11 @@ class BridgeStore:
                 );
                 """
             )
+            # Migration for databases created by v0.1.0: track who last overwrote an artifact.
+            artifact_cols = {r["name"] for r in conn.execute("PRAGMA table_info(artifacts)")}
+            if "updated_by" not in artifact_cols:
+                conn.execute("ALTER TABLE artifacts ADD COLUMN updated_by TEXT")
+                conn.execute("UPDATE artifacts SET updated_by = created_by WHERE updated_by IS NULL")
 
     # ------------------------------------------------------------------
     # Tasks
@@ -243,26 +248,36 @@ class BridgeStore:
         return [self._row_to_task(r) for r in rows]
 
     def claim_task(self, task_id: str, claimed_by: str) -> dict[str, Any]:
+        """Atomically claim a task.
+
+        Succeeds if the task is pending, or already in progress for the same
+        claimant (idempotent re-claim). Two agents racing for one task cannot
+        both win: the check and the update are a single UPDATE statement.
+        """
         now = utc_now_iso()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"Task not found: {task_id}")
-            if row["status"] not in ("pending", "in_progress"):
-                raise ValueError(
-                    f"Cannot claim task {task_id} with status {row['status']!r}"
-                )
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'in_progress', claimed_by = ?, updated_at = ?
                 WHERE id = ?
+                  AND (status = 'pending'
+                       OR (status = 'in_progress' AND claimed_by = ?))
                 """,
-                (claimed_by, now, task_id),
+                (claimed_by, now, task_id, claimed_by),
             )
-            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        assert updated is not None
-        return self._row_to_task(updated)
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Task not found: {task_id}")
+            if cursor.rowcount == 0:
+                if row["status"] == "in_progress":
+                    raise ValueError(
+                        f"Task {task_id} is already claimed by {row['claimed_by']!r}"
+                    )
+                raise ValueError(
+                    f"Cannot claim task {task_id} with status {row['status']!r}"
+                )
+        return self._row_to_task(row)
 
     def complete_task(
         self,
@@ -272,7 +287,14 @@ class BridgeStore:
         summary: str | None = None,
         artifacts: list[str] | None = None,
         status: str = "completed",
+        completed_by: str | None = None,
     ) -> dict[str, Any]:
+        """Finish a task.
+
+        Only open tasks (pending / in_progress) can be finished, so a completed
+        or cancelled result is never overwritten. If the task has been claimed,
+        only the claimant may complete or fail it; either side may cancel.
+        """
         if status not in ("completed", "failed", "cancelled"):
             raise ValueError("status must be 'completed', 'failed', or 'cancelled'")
         now = utc_now_iso()
@@ -280,14 +302,28 @@ class BridgeStore:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Task not found: {task_id}")
+            if row["status"] not in ("pending", "in_progress"):
+                raise ValueError(
+                    f"Task {task_id} is already {row['status']!r} and cannot be changed"
+                )
+            if (
+                completed_by is not None
+                and status != "cancelled"
+                and row["claimed_by"] is not None
+                and row["claimed_by"] != completed_by
+            ):
+                raise ValueError(
+                    f"Task {task_id} is claimed by {row['claimed_by']!r}; "
+                    f"{completed_by!r} cannot mark it {status!r}"
+                )
             existing_artifacts = json.loads(row["artifacts"])
             merged_artifacts = list(dict.fromkeys(existing_artifacts + (artifacts or [])))
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE tasks
                 SET status = ?, summary = ?, result = ?, artifacts = ?,
                     updated_at = ?, completed_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status IN ('pending', 'in_progress')
                 """,
                 (
                     status,
@@ -299,6 +335,8 @@ class BridgeStore:
                     task_id,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise ValueError(f"Task {task_id} was closed by another agent")
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         assert updated is not None
         return self._row_to_task(updated)
@@ -383,9 +421,14 @@ class BridgeStore:
         if namespace:
             clauses.append("namespace = ?")
             params.append(namespace.strip())
+        if tag:
+            # Filter in SQL so LIMIT applies to matching rows, not to all rows.
+            clauses.append("EXISTS (SELECT 1 FROM json_each(context_entries.tags) WHERE value = ?)")
+            params.append(tag)
         if query:
-            clauses.append("(key LIKE ? OR value LIKE ?)")
-            like = f"%{query}%"
+            clauses.append("(key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\')")
+            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped}%"
             params.extend([like, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_limit = max(1, min(limit, 200))
@@ -398,10 +441,21 @@ class BridgeStore:
         params.append(safe_limit)
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        entries = [self._row_to_context(r) for r in rows]
-        if tag:
-            entries = [e for e in entries if tag in e["tags"]]
-        return entries
+        return [self._row_to_context(r) for r in rows]
+
+    def resolve_context_ref(self, ref: str) -> dict[str, Any] | None:
+        """Resolve a task context reference.
+
+        A reference is either `key` (default namespace) or `namespace:key`.
+        Keys that themselves contain ':' in the default namespace still resolve,
+        because the whole string is tried as a default-namespace key as a fallback.
+        """
+        ns, sep, key = ref.partition(":")
+        if sep and ns and key:
+            entry = self.get_context(key, namespace=ns)
+            if entry is not None:
+                return entry
+        return self.get_context(ref)
 
     def delete_context(self, key: str, namespace: str = "default") -> bool:
         with self._connect() as conn:
@@ -433,6 +487,7 @@ class BridgeStore:
             "size_bytes": row["size_bytes"],
             "task_id": row["task_id"],
             "created_by": row["created_by"],
+            "updated_by": row["updated_by"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -452,7 +507,10 @@ class BridgeStore:
             raise ValueError(f"Invalid artifact path for {name!r}")
 
         data = content.encode("utf-8")
-        target_path.write_bytes(data)
+        # Write to a temp file then rename, so a reader never sees a half-written artifact.
+        tmp_path = target_path.with_name(f".{safe_name}.tmp")
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, target_path)
         now = utc_now_iso()
 
         with self._connect() as conn:
@@ -460,13 +518,14 @@ class BridgeStore:
                 """
                 INSERT INTO artifacts (
                     name, path, mime_type, size_bytes, task_id,
-                    created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    created_by, updated_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     path = excluded.path,
                     mime_type = excluded.mime_type,
                     size_bytes = excluded.size_bytes,
                     task_id = COALESCE(excluded.task_id, artifacts.task_id),
+                    updated_by = excluded.updated_by,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -475,6 +534,7 @@ class BridgeStore:
                     mime_type,
                     len(data),
                     task_id,
+                    created_by,
                     created_by,
                     now,
                     now,
@@ -495,7 +555,10 @@ class BridgeStore:
         if row is None:
             return None
         meta = self._row_to_artifact(row)
-        artifact_path = Path(meta["path"])
+        # Never trust the stored path: always read from inside artifacts_dir.
+        artifact_path = (self.artifacts_dir / safe_name).resolve()
+        if artifact_path.parent != self.artifacts_dir:
+            raise ValueError(f"Invalid artifact path for {name!r}")
         if not artifact_path.exists():
             raise FileNotFoundError(f"Artifact file missing on disk: {artifact_path}")
         meta["content"] = artifact_path.read_text(encoding="utf-8")

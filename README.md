@@ -1,127 +1,79 @@
-# Claude Cowork ↔ Google Antigravity Connector
+# Claude ↔ Google Antigravity Direct Connector
 
-A bidirectional local **Model Context Protocol (MCP)** hub in Python that connects **Claude Cowork** (Claude Desktop) and **Google Antigravity** (App, IDE, or `agy` CLI).
+Talk directly between **Claude** (Claude Desktop / Cowork) and **Google Antigravity** in **plain English** — no commands, no queues, no switching windows.
+
+- **In Claude**, just write: *"Hey Antigravity, check my repo and explain how auth works."*
+  → Automatically spins up a fresh Antigravity session and returns Antigravity's answer right in the same Claude chat.
+- **In Antigravity**, just write: *"Hey Claude, turn this feature summary into a crisp launch email."*
+  → Automatically spins up a fresh Claude session and returns Claude's answer right in the same Antigravity chat.
 
 ## How It Works
 
-Both Claude Cowork and Antigravity connect to the same local Python MCP server (`cowork-antigravity-bridge`). Each client runs its own `stdio` process with its identity (`--client claude_cowork` or `--client antigravity`), backed by a shared **SQLite WAL database** and **artifacts directory** (`~/.cowork-antigravity-bridge/`).
+Each app connects to one local MCP tool (`ask_antigravity` in Claude, `ask_claude` in Antigravity):
 
 ```
-┌──────────────────┐         stdio MCP          ┌─────────────────────────────┐
-│  Claude Cowork   │◄──────────────────────────►│ cowork-antigravity-bridge   │
-│ (Claude Desktop) │                            │   (--client claude_cowork)  │
-└──────────────────┘                            └──────────────┬──────────────┘
-                                                               │
-                                                SQLite WAL + shared artifacts/
-                                                (~/.cowork-antigravity-bridge/)
-                                                               │
-┌──────────────────┐         stdio MCP          ┌──────────────▼──────────────┐
-│   Antigravity    │◄──────────────────────────►│ cowork-antigravity-bridge   │
-│ (App / IDE / CLI)│                            │    (--client antigravity)   │
-└──────────────────┘                            └─────────────────────────────┘
+Claude Desktop / Cowork  ── ask_antigravity ──►  agy -p (new session)  ──► reply back in same Claude chat
+Google Antigravity       ── ask_claude      ──►  claude -p (new session) ──► reply back in same Antigravity chat
 ```
 
-### Capabilities
-
-- **Bidirectional Task Handoff**: `send_task`, `list_tasks`, `get_task`, `claim_task`, `complete_task`
-- **Shared Context / Memory**: `set_context`, `get_context`, `list_context`, `delete_context` (namespaced & tagged)
-- **Shared Artifacts (File Handoff)**: `save_artifact`, `read_artifact`, `list_artifacts`
-- **Direct Antigravity Execution (Optional)**: `run_antigravity_task` lets Claude Cowork synchronously delegate a prompt to Antigravity via the `google-antigravity` Python SDK or `agy` CLI and automatically logs the run in the shared task history.
-- **MCP Resources**: `bridge://status`, `bridge://tasks/pending`, `bridge://context`
-- **Optional Streamable HTTP Mode**: Run `--transport streamable-http --port 8765` if you prefer a single local HTTP server (or want to expose it behind an HTTPS tunnel for remote Claude Cowork Custom Connectors).
+- **Claude → Antigravity** uses the Antigravity CLI (`agy -p`, signed in with your Antigravity account) and falls back to the `google-antigravity` Python SDK (`GEMINI_API_KEY`).
+- **Antigravity → Claude** uses the official Claude CLI (`claude -p`, signed in with your Claude Pro/Max/Ultra/Team subscription) and falls back to the Anthropic Messages API (`ANTHROPIC_API_KEY`).
+- Follow-up turns can optionally pass `continue_session_id` to continue the previous session; omitting it always creates a brand-new chat.
 
 ---
 
-## Installation
+## Quick Setup (macOS / Linux / Windows)
 
-### One-Command Automated Setup (Recommended)
+### 1. Make sure both CLIs are installed and signed in once
 
-Run the cross-platform installer on the machine where Claude Desktop (Cowork) and Antigravity are installed:
+- **Antigravity CLI (`agy`)** — install Antigravity CLI and run `agy` once to sign in.
+- **Claude CLI (`claude`)** — uses your existing Claude subscription (no extra API billing):
+  ```bash
+  curl -fsSL https://claude.ai/install.sh | bash
+  claude
+  ```
+
+### 2. Install the connector
 
 ```bash
+git clone https://github.com/galahadveer/cowork-antigravity-connector.git
 cd cowork-antigravity-connector
 python3 install.py
 ```
 
-This creates `.venv`, installs the package, installs the `cowork-bridge` Antigravity skill, and safely merges the MCP entries into both `~/.gemini/config/mcp_config.json` and Claude Desktop's `claude_desktop_config.json` (creating `.bak` backups first).
+`install.py` automatically:
+1. Creates `.venv` and installs the connector.
+2. Detects the full paths to `agy` and `claude` so macOS/Windows GUI apps always find them.
+3. Safely merges `claude` into `~/.gemini/config/mcp_config.json` and installs the `ask-claude` skill.
+4. Safely merges `antigravity` into Claude Desktop's `claude_desktop_config.json` (creating timestamped `.bak` backups first).
 
-Useful flags:
+### 3. Restart both apps
+
+- Fully quit and reopen **Claude Desktop** (`Cmd + Q` on macOS).
+- Restart **Antigravity** (local session on **This computer**).
+
+Then just talk naturally:
+- In Claude: *"Hey Antigravity, summarize the files in ~/code/my-app"*
+- In Antigravity: *"Hey Claude, write a 5-bullet executive brief based on this diff"*
+
+### Useful installer flags
+
 - `python3 install.py --dry-run` — preview changes without modifying files
-- `python3 install.py --with-sdk` — also install `google-antigravity` for direct synchronous delegation
-- `python3 install.py --uninstall` — cleanly remove the connector entries
-
-### Manual Installation
-
-```bash
-cd cowork-antigravity-connector
-uv venv
-uv pip install -e .
-```
-
-Optional: enable direct synchronous execution via the Antigravity Python SDK:
-
-```bash
-uv pip install -e ".[antigravity]"
-export GEMINI_API_KEY="your_api_key_here"
-```
+- `python3 install.py --with-sdk` — also install `google-antigravity` Python SDK fallback
+- `python3 install.py --gemini-api-key KEY` — store key in Claude Desktop MCP config (plain text; never read from env automatically)
+- `python3 install.py --anthropic-api-key KEY` — store key in Antigravity MCP config as API fallback (plain text; never read from env automatically)
+- `python3 install.py --enable-queue` — also enable optional async SQLite task queue / context / artifact tools
+- `python3 install.py --uninstall` — cleanly remove connector entries and skill
 
 ---
 
-## Configuration
+## Security
 
-### 1. Connect Google Antigravity
+Treat this connector as a local, single-user tool:
 
-Merge `configs/antigravity_mcp_config.json` into **`~/.gemini/config/mcp_config.json`** (replace `/ABSOLUTE/PATH/TO/cowork-antigravity-connector` with your actual path):
-
-```json
-{
-  "mcpServers": {
-    "cowork-bridge": {
-      "command": "/ABSOLUTE/PATH/TO/cowork-antigravity-connector/.venv/bin/cowork-antigravity-bridge",
-      "args": ["--client", "antigravity"]
-    }
-  }
-}
-```
-
-Optional: copy `configs/antigravity-skill/` into `~/.gemini/config/skills/cowork-bridge/` (or `.agents/skills/cowork-bridge/` in your repo) so Antigravity automatically knows the handoff conventions.
-
-### 2. Connect Claude Cowork (Claude Desktop)
-
-Merge `configs/claude_desktop_config.json` into your Claude Desktop MCP configuration:
-
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-- **Linux**: `~/.config/Claude/claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "antigravity-bridge": {
-      "command": "/ABSOLUTE/PATH/TO/cowork-antigravity-connector/.venv/bin/cowork-antigravity-bridge",
-      "args": ["--client", "claude_cowork"],
-      "env": {
-        "GEMINI_API_KEY": ""
-      }
-    }
-  }
-}
-```
-
-Restart Claude Desktop so Cowork loads the local MCP server.
-
----
-
-## Example Workflows
-
-1. **Cowork → Antigravity (Async Handoff)**
-   - In Claude Cowork: *"Save the Q4 API spec as an artifact `api-spec.md` and send a high-priority task to Antigravity to implement the `/v2/reports` endpoint in `/Users/me/code/backend`."*
-   - In Antigravity: *"Check my pending tasks from Cowork, read `api-spec.md`, implement the endpoint, and mark the task complete with a summary."*
-2. **Antigravity → Cowork (Research / Docs / Comms Handoff)**
-   - In Antigravity: *"Save the release diff summary as `release-v1.4.md` and send a task to Claude Cowork to draft the customer changelog and slide deck."*
-   - In Claude Cowork: *"Check my pending tasks from Antigravity and draft the changelog from `release-v1.4.md`."*
-3. **Cowork → Antigravity (Direct Synchronous Run)**
-   - In Claude Cowork: *"Use `run_antigravity_task` to analyze `/Users/me/code/backend` and explain how auth middleware works."*
+- **Read-only by default.** Both `ask_antigravity` and `ask_claude` run read-only (`--mode=plan` on `agy`, `--permission-mode plan` on `claude`) unless `allow_writes=true` is explicitly passed. Override flags with `ANTIGRAVITY_CLI_READONLY_ARGS`, `ANTIGRAVITY_CLI_WRITE_ARGS`, `CLAUDE_CLI_READONLY_ARGS`, or `CLAUDE_CLI_WRITE_ARGS`.
+- **HTTP mode needs a token.** If you run `--transport streamable-http`, the server refuses to start unless `BRIDGE_AUTH_TOKEN` is set to a secret of at least 32 characters (`Authorization: Bearer <token>`). Keep it bound to `127.0.0.1`.
+- **API keys.** Keys passed via `--gemini-api-key` or `--anthropic-api-key` are written in plain text to the MCP config. Prefer signing in with `agy` and `claude` CLIs instead.
 
 ---
 
