@@ -52,6 +52,8 @@ class BridgeStore:
         )
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir = (self.db_path.parent / "runs").resolve()
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     @contextmanager
@@ -119,6 +121,35 @@ class BridgeStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY,
+                    client TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    command TEXT NOT NULL DEFAULT '[]',
+                    workspace_path TEXT,
+                    allow_writes INTEGER NOT NULL DEFAULT 0,
+                    pid INTEGER,
+                    worker_pid INTEGER,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    exit_code INTEGER,
+                    session_id TEXT,
+                    reply TEXT NOT NULL DEFAULT '',
+                    tool_calls TEXT NOT NULL DEFAULT '[]',
+                    created_files TEXT NOT NULL DEFAULT '[]',
+                    diagnostics TEXT,
+                    error TEXT,
+                    stdout_path TEXT,
+                    stderr_path TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_ms INTEGER
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_runs_started_at
+                    ON runs(started_at DESC);
                 """
             )
             # Migration for databases created by v0.1.0: track who last overwrote an artifact.
@@ -580,6 +611,150 @@ class BridgeStore:
         return [self._row_to_artifact(r) for r in rows]
 
     # ------------------------------------------------------------------
+    # Direct Run Logs & Background Jobs
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_run(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "client": row["client"],
+            "target": row["target"],
+            "backend": row["backend"],
+            "prompt": row["prompt"],
+            "command": json.loads(row["command"]),
+            "workspace_path": row["workspace_path"],
+            "allow_writes": bool(row["allow_writes"]),
+            "pid": row["pid"],
+            "worker_pid": row["worker_pid"],
+            "status": row["status"],
+            "exit_code": row["exit_code"],
+            "session_id": row["session_id"],
+            "reply": row["reply"],
+            "tool_calls": json.loads(row["tool_calls"]),
+            "created_files": json.loads(row["created_files"]),
+            "diagnostics": row["diagnostics"],
+            "error": row["error"],
+            "stdout_path": row["stdout_path"],
+            "stderr_path": row["stderr_path"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "duration_ms": row["duration_ms"],
+        }
+
+    def create_run(
+        self,
+        *,
+        client: str,
+        target: str,
+        backend: str,
+        prompt: str,
+        command: list[str] | None = None,
+        workspace_path: str | None = None,
+        allow_writes: bool = False,
+        status: str = "running",
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        run_id = job_id or f"job_{uuid.uuid4().hex[:10]}"
+        run_dir = self.runs_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stdout_path = str(run_dir / "stdout.log")
+        stderr_path = str(run_dir / "stderr.log")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    id, client, target, backend, prompt, command, workspace_path,
+                    allow_writes, status, stdout_path, stderr_path, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    client,
+                    target,
+                    backend,
+                    prompt,
+                    json.dumps(command or []),
+                    workspace_path,
+                    1 if allow_writes else 0,
+                    status,
+                    stdout_path,
+                    stderr_path,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        assert row is not None
+        return self._row_to_run(row)
+
+    def update_run(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {
+            "backend",
+            "command",
+            "workspace_path",
+            "pid",
+            "worker_pid",
+            "status",
+            "exit_code",
+            "session_id",
+            "reply",
+            "tool_calls",
+            "created_files",
+            "diagnostics",
+            "error",
+            "finished_at",
+            "duration_ms",
+        }
+        updates: list[str] = []
+        params: list[Any] = []
+        for key, value in fields.items():
+            if key not in allowed:
+                raise ValueError(f"Unsupported run field: {key!r}")
+            if key in ("command", "tool_calls", "created_files"):
+                value = json.dumps(value if value is not None else [])
+            updates.append(f"{key} = ?")
+            params.append(value)
+        if not updates:
+            return self.get_run(job_id)
+
+        params.append(job_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE runs SET {', '.join(updates)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_run(row) if row else None
+
+    def get_run(self, job_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_run(row) if row else None
+
+    def list_runs(
+        self,
+        *,
+        target: str | None = None,
+        status: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target:
+            clauses.append("target = ?")
+            params.append(target)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        safe_limit = max(1, min(limit, 100))
+        params.append(safe_limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM runs {where} ORDER BY started_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_run(r) for r in rows]
+
+    # ------------------------------------------------------------------
     # Stats
     # ------------------------------------------------------------------
 
@@ -596,11 +771,14 @@ class BridgeStore:
 
             context_count = conn.execute("SELECT COUNT(*) FROM context_entries").fetchone()[0]
             artifact_count = conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+            run_count = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
 
         return {
             "db_path": str(self.db_path),
             "artifacts_dir": str(self.artifacts_dir),
+            "runs_dir": str(self.runs_dir),
             "tasks": task_counts,
             "context_count": context_count,
             "artifact_count": artifact_count,
+            "run_count": run_count,
         }

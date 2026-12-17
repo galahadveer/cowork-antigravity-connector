@@ -2,11 +2,15 @@
 
 By default (direct mode — no bridge or task queues):
 - Connected to Claude Desktop / Cowork (`--client claude_cowork`):
-  exposes `ask_antigravity` so writing "Hey Antigravity, ..." creates a fresh
-  Antigravity session and returns its reply right back in the same Claude chat.
+  exposes `ask_antigravity` and `check_antigravity_job`. Fast requests finish
+  and reply in one call; long tool-using builds run detached in the background
+  so Claude Desktop's MCP timeout never cancels them.
 - Connected to Google Antigravity (`--client antigravity`):
-  exposes `ask_claude` so writing "Hey Claude, ..." creates a fresh Claude
-  session and returns its reply right back in the same Antigravity chat.
+  exposes `ask_claude` and `check_claude_job` with the exact same fast-or-background
+  behavior.
+
+Every direct run is logged to `~/.cowork-antigravity-bridge/bridge.db` (table `runs`)
+with stdout/stderr logs in `~/.cowork-antigravity-bridge/runs/<job_id>/`.
 
 Pass `--enable-queue` if you also want the optional SQLite async task queue,
 shared context, and artifact handoff tools.
@@ -19,21 +23,46 @@ import hmac
 import json
 import os
 import sys
+import time
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from cowork_antigravity_connector.runner import (
+    cancel_job,
     detect_backends,
     detect_claude_backends,
-    run_antigravity,
-    run_claude,
+    format_run_response,
+    run_claude_via_api,
+    run_via_sdk,
+    start_cli_job,
+    wait_for_job,
 )
-from cowork_antigravity_connector.store import BridgeStore, VALID_CLIENTS
+from cowork_antigravity_connector.store import BridgeStore, VALID_CLIENTS, utc_now_iso
 
 
 def _other_client(client: str) -> str:
     return "antigravity" if client == "claude_cowork" else "claude_cowork"
+
+
+def _recent_run_summaries(store: BridgeStore, target: str, limit: int = 5) -> list[dict[str, Any]]:
+    summaries: list[dict[str, Any]] = []
+    for run in store.list_runs(target=target, limit=limit):
+        summaries.append(
+            {
+                "job_id": run["id"],
+                "status": run["status"],
+                "backend": run["backend"],
+                "workspace_path": run["workspace_path"],
+                "exit_code": run["exit_code"],
+                "duration_ms": run["duration_ms"],
+                "started_at": run["started_at"],
+                "stdout_path": run["stdout_path"],
+                "stderr_path": run["stderr_path"],
+                "error": run["error"],
+            }
+        )
+    return summaries
 
 
 def create_server(
@@ -47,28 +76,35 @@ def create_server(
     if client_name not in VALID_CLIENTS:
         raise ValueError(f"client_name must be one of {VALID_CLIENTS}, got {client_name!r}")
 
+    store = BridgeStore(db_path=db_path, artifacts_dir=artifacts_dir)
+
     if client_name == "claude_cowork":
         server_name = "antigravity"
         instructions = (
             "Direct connector to Google Antigravity. Whenever the user writes in plain English "
             "asking Antigravity to do something (for example: 'hey Antigravity...', "
-            "'ask Antigravity...', 'have Antigravity...'), immediately call `ask_antigravity` "
-            "and present Antigravity's answer directly in this chat. Do not ask the user to "
-            "run commands or manage queues."
+            "'ask Antigravity...', 'have Antigravity...'), immediately call `ask_antigravity`. "
+            "Fast requests return the reply right away. Longer builds keep running detached in "
+            "the background and return status='running' with a job_id — automatically call "
+            "`check_antigravity_job(job_id=..., wait_seconds=45)` until it finishes, then present "
+            "Antigravity's answer and created file paths directly in this chat."
         )
     else:
         server_name = "claude"
         instructions = (
             "Direct connector to Claude. Whenever the user writes in plain English asking "
             "Claude to do something (for example: 'hey Claude...', 'ask Claude...', "
-            "'have Claude...'), immediately call `ask_claude` and present Claude's answer "
-            "directly in this chat. Do not ask the user to run commands or manage queues."
+            "'have Claude...'), immediately call `ask_claude`. Fast requests return Claude's "
+            "reply right away. Longer tasks keep running detached in the background and return "
+            "status='running' with a job_id — automatically call "
+            "`check_claude_job(job_id=..., wait_seconds=45)` until it finishes, then present "
+            "Claude's answer directly in this chat."
         )
 
     mcp = MCPServer(name=server_name, instructions=instructions)
 
     # ------------------------------------------------------------------
-    # Direct Plain-English Chat Tools (Default — No Bridge Needed)
+    # Direct Plain-English Chat Tools (Default — Fast or Detached Background)
     # ------------------------------------------------------------------
 
     if client_name == "claude_cowork":
@@ -79,47 +115,124 @@ def create_server(
             workspace_path: str | None = None,
             allow_writes: bool = False,
             continue_session_id: str | None = None,
-            timeout_seconds: int = 180,
+            wait_seconds: int = 45,
+            max_runtime_seconds: int = 1800,
         ) -> dict[str, Any]:
-            """Send a plain-English request directly to Google Antigravity in a new chat and return its answer here.
+            """Send a plain-English request directly to Google Antigravity in a new chat.
 
-            Use automatically whenever the user says "hey Antigravity", "ask Antigravity",
-            "tell Antigravity", or wants Antigravity to answer, analyze, or build something.
+            Runs detached in the background so long builds (videos, apps, refactors) never
+            get killed by Claude Desktop's MCP tool-call timeout. Waits up to `wait_seconds`
+            (default 45s, max 55s): fast answers return immediately; if still running, returns
+            `status="running"` and `job_id` so you can call `check_antigravity_job`.
 
             Args:
                 prompt: What to ask Antigravity to do (plain English).
-                workspace_path: Optional local folder/repo path for Antigravity to work in.
-                allow_writes: Set true ONLY when the user explicitly asks Antigravity to edit
-                              files or make changes. Defaults to false (read-only).
-                continue_session_id: Optional session_id from a previous `ask_antigravity`
-                                     reply to continue that same Antigravity chat.
-                timeout_seconds: Timeout in seconds (default 180, max 1800).
+                workspace_path: Optional local folder/repo path. If omitted, defaults to
+                                `~/AntigravityWorkspace` when `allow_writes=true` or `~` otherwise.
+                allow_writes: Set true ONLY when the user asks Antigravity to create/edit files
+                              or build artifacts. Defaults to false (read-only `--mode=plan`).
+                continue_session_id: Optional `session_id` from a previous reply to continue that chat.
+                wait_seconds: Seconds to wait during this call before returning `status="running"`
+                              (default 45, clamped to 0-55 so Claude Desktop never times out).
+                max_runtime_seconds: Hard runtime limit for the detached background job (default 1800).
             """
-            res = await run_antigravity(
-                prompt,
-                mode="auto",
-                workspace_path=workspace_path,
-                allow_writes=allow_writes,
-                continue_session_id=continue_session_id,
-                timeout_seconds=timeout_seconds,
-            )
+            backends = detect_backends()
+            if backends["cli_ready"]:
+                run, err = start_cli_job(
+                    store,
+                    target="antigravity",
+                    client=client_name,
+                    prompt=prompt,
+                    workspace_path=workspace_path,
+                    allow_writes=allow_writes,
+                    continue_session_id=continue_session_id,
+                    max_runtime_seconds=max_runtime_seconds,
+                )
+                if err or run is None:
+                    return {"ok": False, "status": "failed", "backend": "cli", "error": err}
+                latest = await wait_for_job(store, run["id"], wait_seconds=wait_seconds)
+                return format_run_response(latest or run, target_label="Antigravity")
+
+            if backends["sdk_ready"] and not workspace_path:
+                run = store.create_run(
+                    client=client_name,
+                    target="antigravity",
+                    backend="sdk",
+                    prompt=prompt,
+                    allow_writes=allow_writes,
+                    status="running",
+                )
+                t0 = time.monotonic()
+                res = await run_via_sdk(
+                    prompt,
+                    workspace_path=workspace_path,
+                    allow_writes=allow_writes,
+                    timeout_seconds=min(max_runtime_seconds, 55),
+                )
+                updated = store.update_run(
+                    run["id"],
+                    status="completed" if res.ok else "failed",
+                    reply=res.output,
+                    tool_calls=res.tool_calls,
+                    error=res.error,
+                    finished_at=utc_now_iso(),
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return format_run_response(updated or run, target_label="Antigravity")
+
             return {
-                "ok": res.ok,
-                "reply": res.output,
-                "session_id": res.session_id,
-                "workspace_path": res.workspace_path,
-                "backend": res.backend,
-                "diagnostics": res.diagnostics,
-                "error": res.error,
+                "ok": False,
+                "status": "failed",
+                "backend": "auto",
+                "error": (
+                    "Antigravity is not ready on this machine: `agy` CLI was not found"
+                    + (
+                        " and the Python SDK does not support workspace_path."
+                        if workspace_path
+                        else " and google-antigravity SDK + GEMINI_API_KEY are not configured."
+                    )
+                    + " Install the Antigravity CLI (`agy`) and sign in once, then try again."
+                ),
             }
 
         @mcp.tool()
+        async def check_antigravity_job(
+            job_id: str,
+            wait_seconds: int = 45,
+            cancel: bool = False,
+        ) -> dict[str, Any]:
+            """Check progress or wait for a background `ask_antigravity` job to finish.
+
+            Call repeatedly with the `job_id` returned by `ask_antigravity` whenever
+            `status == "running"`. Each call waits safely up to `wait_seconds` (max 55s)
+            and returns live tool progress, created files, or the final reply.
+
+            Args:
+                job_id: The job ID returned by `ask_antigravity`.
+                wait_seconds: Seconds to wait for completion before returning current progress (0-55).
+                cancel: Set true to stop a running background job.
+            """
+            if cancel:
+                cancelled = cancel_job(store, job_id)
+                if cancelled is None:
+                    return {"ok": False, "error": f"Job not found: {job_id}"}
+                return format_run_response(cancelled, target_label="Antigravity")
+
+            run = await wait_for_job(store, job_id, wait_seconds=wait_seconds)
+            if run is None:
+                return {"ok": False, "error": f"Job not found: {job_id}"}
+            return format_run_response(run, target_label="Antigravity")
+
+        @mcp.tool()
         def connector_status() -> dict[str, Any]:
-            """Check whether Google Antigravity is ready to answer direct requests from Claude."""
+            """Check whether Google Antigravity is ready and show recent run logs."""
             return {
                 "client": client_name,
                 "target": "antigravity",
                 "antigravity": detect_backends(),
+                "db_path": str(store.db_path),
+                "runs_dir": str(store.runs_dir),
+                "recent_runs": _recent_run_summaries(store, target="antigravity", limit=5),
             }
 
     else:
@@ -130,47 +243,120 @@ def create_server(
             workspace_path: str | None = None,
             allow_writes: bool = False,
             continue_session_id: str | None = None,
-            timeout_seconds: int = 180,
+            wait_seconds: int = 45,
+            max_runtime_seconds: int = 1800,
         ) -> dict[str, Any]:
-            """Send a plain-English request directly to Claude in a new chat and return Claude's answer here.
+            """Send a plain-English request directly to Claude in a new chat.
 
-            Use automatically whenever the user says "hey Claude", "ask Claude",
-            "tell Claude", or wants Claude to draft, research, review, or do something.
+            Runs detached in the background so long tasks never time out. Waits up to
+            `wait_seconds` (default 45s, max 55s): fast answers return immediately; if still
+            running, returns `status="running"` and `job_id` so you can call `check_claude_job`.
 
             Args:
                 prompt: What to ask Claude to do (plain English).
                 workspace_path: Optional local folder/repo path for Claude to inspect or work in.
                 allow_writes: Set true ONLY when the user explicitly asks Claude to edit files
-                              or make changes. Defaults to false (read-only).
-                continue_session_id: Optional session_id from a previous `ask_claude` reply
-                                     to continue that same Claude chat.
-                timeout_seconds: Timeout in seconds (default 180, max 1800).
+                              or make changes. Defaults to false (read-only `--permission-mode plan`).
+                continue_session_id: Optional `session_id` from a previous reply to continue that chat.
+                wait_seconds: Seconds to wait during this call before returning `status="running"` (0-55).
+                max_runtime_seconds: Hard runtime limit for the detached background job (default 1800).
             """
-            res = await run_claude(
-                prompt,
-                mode="auto",
-                workspace_path=workspace_path,
-                allow_writes=allow_writes,
-                continue_session_id=continue_session_id,
-                timeout_seconds=timeout_seconds,
-            )
+            backends = detect_claude_backends()
+            if backends["cli_ready"]:
+                run, err = start_cli_job(
+                    store,
+                    target="claude_cowork",
+                    client=client_name,
+                    prompt=prompt,
+                    workspace_path=workspace_path,
+                    allow_writes=allow_writes,
+                    continue_session_id=continue_session_id,
+                    max_runtime_seconds=max_runtime_seconds,
+                )
+                if err or run is None:
+                    return {"ok": False, "status": "failed", "backend": "claude_cli", "error": err}
+                latest = await wait_for_job(store, run["id"], wait_seconds=wait_seconds)
+                return format_run_response(latest or run, target_label="Claude")
+
+            if backends["api_ready"] and not workspace_path:
+                run = store.create_run(
+                    client=client_name,
+                    target="claude_cowork",
+                    backend="claude_api",
+                    prompt=prompt,
+                    allow_writes=allow_writes,
+                    status="running",
+                )
+                t0 = time.monotonic()
+                res = await run_claude_via_api(
+                    prompt,
+                    workspace_path=workspace_path,
+                    timeout_seconds=min(max_runtime_seconds, 55),
+                )
+                updated = store.update_run(
+                    run["id"],
+                    status="completed" if res.ok else "failed",
+                    session_id=res.session_id,
+                    reply=res.output,
+                    error=res.error,
+                    finished_at=utc_now_iso(),
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return format_run_response(updated or run, target_label="Claude")
+
             return {
-                "ok": res.ok,
-                "reply": res.output,
-                "session_id": res.session_id,
-                "workspace_path": res.workspace_path,
-                "backend": res.backend,
-                "diagnostics": res.diagnostics,
-                "error": res.error,
+                "ok": False,
+                "status": "failed",
+                "backend": "auto",
+                "error": (
+                    "Claude is not ready on this machine: `claude` CLI was not found"
+                    + (
+                        " (and workspace_path requires the `claude` CLI)."
+                        if workspace_path
+                        else " and ANTHROPIC_API_KEY is not set."
+                    )
+                    + " Install Claude Code (`curl -fsSL https://claude.ai/install.sh | bash`) "
+                    "and sign in once with `claude`, then try again."
+                ),
             }
 
         @mcp.tool()
+        async def check_claude_job(
+            job_id: str,
+            wait_seconds: int = 45,
+            cancel: bool = False,
+        ) -> dict[str, Any]:
+            """Check progress or wait for a background `ask_claude` job to finish.
+
+            Call repeatedly with the `job_id` returned by `ask_claude` whenever
+            `status == "running"`.
+
+            Args:
+                job_id: The job ID returned by `ask_claude`.
+                wait_seconds: Seconds to wait for completion before returning current progress (0-55).
+                cancel: Set true to stop a running background job.
+            """
+            if cancel:
+                cancelled = cancel_job(store, job_id)
+                if cancelled is None:
+                    return {"ok": False, "error": f"Job not found: {job_id}"}
+                return format_run_response(cancelled, target_label="Claude")
+
+            run = await wait_for_job(store, job_id, wait_seconds=wait_seconds)
+            if run is None:
+                return {"ok": False, "error": f"Job not found: {job_id}"}
+            return format_run_response(run, target_label="Claude")
+
+        @mcp.tool()
         def connector_status() -> dict[str, Any]:
-            """Check whether Claude is ready to answer direct requests from Antigravity."""
+            """Check whether Claude is ready and show recent run logs."""
             return {
                 "client": client_name,
                 "target": "claude",
                 "claude": detect_claude_backends(),
+                "db_path": str(store.db_path),
+                "runs_dir": str(store.runs_dir),
+                "recent_runs": _recent_run_summaries(store, target="claude_cowork", limit=5),
             }
 
     # ------------------------------------------------------------------
@@ -178,7 +364,6 @@ def create_server(
     # ------------------------------------------------------------------
 
     if enable_queue:
-        store = BridgeStore(db_path=db_path, artifacts_dir=artifacts_dir)
 
         @mcp.tool()
         def bridge_status() -> dict[str, Any]:
@@ -440,7 +625,7 @@ def main() -> None:
     parser.add_argument(
         "--db",
         default=os.environ.get("BRIDGE_DB_PATH"),
-        help="Path to the optional queue SQLite database.",
+        help="Path to the SQLite run/queue database (default: ~/.cowork-antigravity-bridge/bridge.db).",
     )
     parser.add_argument(
         "--artifacts-dir",

@@ -301,14 +301,60 @@ async def test_http_auth_middleware_rejects_missing_or_wrong_token() -> None:
     assert reached == [True]
 
 
+def test_parse_agy_stream_json_tool_using_runs() -> None:
+    from cowork_antigravity_connector.runner import parse_cli_output
+
+    ndjson = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "conv-stream-42"}),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_index": 1,
+                    "status": "DONE",
+                    "tool_info": {"name": "run_command", "parameters": {"cmd": "pwd"}},
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_index": 2,
+                    "step_type": "agent_response",
+                    "status": "ACTIVE",
+                    "text_delta": "Found folder ",
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_index": 2,
+                    "step_type": "agent_response",
+                    "status": "ACTIVE",
+                    "text_delta": "whatsapp-sunset-video.",
+                }
+            ),
+            # Simulate a tool-using run where terminal result has empty response
+            json.dumps({"event": "result", "conversation_id": "conv-stream-42", "response": ""}),
+        ]
+    )
+    parsed = parse_cli_output(ndjson)
+    assert parsed.session_id == "conv-stream-42"
+    assert parsed.text == "Found folder whatsapp-sunset-video."
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0]["name"] == "run_command"
+    assert parsed.error is None
+
+
 @pytest.mark.asyncio
 async def test_direct_plain_english_mcp_both_directions(tmp_path: Path) -> None:
-    """Verify default direct mode exposes ONLY clean ask_antigravity / ask_claude tools."""
+    """Verify default direct mode exposes clean ask_* + check_*_job tools and logs runs."""
+    db_path = tmp_path / "direct.db"
     fake_agy = tmp_path / "fake_agy.py"
     fake_agy.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
-        "print(json.dumps({'response': 'Hello from Antigravity!', 'conversation_id': 'agy-1'}))\n",
+        "import json\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'agy-1'}))\n"
+        "print(json.dumps({'event': 'result', 'response': 'Hello from Antigravity!', 'conversation_id': 'agy-1'}))\n",
         encoding="utf-8",
     )
     fake_agy.chmod(0o755)
@@ -316,7 +362,7 @@ async def test_direct_plain_english_mcp_both_directions(tmp_path: Path) -> None:
     fake_claude = tmp_path / "fake_claude.py"
     fake_claude.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
+        "import json\n"
         "print(json.dumps({'result': 'Hello from Claude!', 'session_id': 'claude-1'}))\n",
         encoding="utf-8",
     )
@@ -327,38 +373,193 @@ async def test_direct_plain_english_mcp_both_directions(tmp_path: Path) -> None:
     # 1. Claude Desktop -> Antigravity
     claude_params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "cowork_antigravity_connector.server", "--client", "claude_cowork"],
+        args=[
+            "-m",
+            "cowork_antigravity_connector.server",
+            "--client",
+            "claude_cowork",
+            "--db",
+            str(db_path),
+        ],
         env={**base_env, "ANTIGRAVITY_CLI_CMD": str(fake_agy)},
     )
     async with stdio_client(claude_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             tool_names = {t.name for t in (await session.list_tools()).tools}
-            assert tool_names == {"ask_antigravity", "connector_status"}
+            assert tool_names == {"ask_antigravity", "check_antigravity_job", "connector_status"}
 
             res = await session.call_tool("ask_antigravity", {"prompt": "say hi"})
             payload = json.loads(res.content[0].text)
             assert payload["ok"] is True
+            assert payload["status"] == "completed"
             assert payload["reply"] == "Hello from Antigravity!"
             assert payload["session_id"] == "agy-1"
+            assert payload["job_id"].startswith("job_")
+            assert Path(payload["log_paths"]["stdout"]).exists()
+
+            status = json.loads((await session.call_tool("connector_status", {})).content[0].text)
+            assert len(status["recent_runs"]) == 1
+            assert status["recent_runs"][0]["job_id"] == payload["job_id"]
 
     # 2. Antigravity -> Claude
     agy_params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "cowork_antigravity_connector.server", "--client", "antigravity"],
+        args=[
+            "-m",
+            "cowork_antigravity_connector.server",
+            "--client",
+            "antigravity",
+            "--db",
+            str(db_path),
+        ],
         env={**base_env, "CLAUDE_CLI_CMD": str(fake_claude)},
     )
     async with stdio_client(agy_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             tool_names = {t.name for t in (await session.list_tools()).tools}
-            assert tool_names == {"ask_claude", "connector_status"}
+            assert tool_names == {"ask_claude", "check_claude_job", "connector_status"}
 
             res = await session.call_tool("ask_claude", {"prompt": "say hi"})
             payload = json.loads(res.content[0].text)
             assert payload["ok"] is True
+            assert payload["status"] == "completed"
             assert payload["reply"] == "Hello from Claude!"
             assert payload["session_id"] == "claude-1"
+
+
+@pytest.mark.asyncio
+async def test_detached_background_job_survives_poll_and_tracks_created_files(
+    tmp_path: Path,
+) -> None:
+    """Long tool-using build returns status='running' immediately and finishes detached."""
+    db_path = tmp_path / "bg.db"
+    workspace = tmp_path / "movies"
+    workspace.mkdir()
+
+    slow_agy = tmp_path / "slow_agy.py"
+    slow_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, time\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'video-sess-1'}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_index': 1, 'status': 'DONE', "
+        "'tool_info': {'name': 'write_to_file'}}), flush=True)\n"
+        "time.sleep(1.5)\n"
+        "out_dir = pathlib.Path('whatsapp-sunset-video')\n"
+        "out_dir.mkdir(exist_ok=True)\n"
+        "(out_dir / 'pitch.mp4').write_bytes(b'MP4DATA')\n"
+        "print(json.dumps({'event': 'result', 'conversation_id': 'video-sess-1', "
+        "'response': 'Rendered pitch.mp4 successfully.'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    slow_agy.chmod(0o755)
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "cowork_antigravity_connector.server",
+            "--client",
+            "claude_cowork",
+            "--db",
+            str(db_path),
+        ],
+        env={**dict(os.environ), "ANTIGRAVITY_CLI_CMD": str(slow_agy)},
+    )
+
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+
+            # wait_seconds=0 simulates hitting the short wait limit before job completes
+            started = json.loads(
+                (
+                    await session.call_tool(
+                        "ask_antigravity",
+                        {
+                            "prompt": "Make the video",
+                            "workspace_path": str(workspace),
+                            "allow_writes": True,
+                            "wait_seconds": 0,
+                        },
+                    )
+                ).content[0].text
+            )
+            assert started["ok"] is True
+            assert started["status"] == "running"
+            job_id = started["job_id"]
+
+            # Poll until done via check_antigravity_job
+            finished = json.loads(
+                (
+                    await session.call_tool(
+                        "check_antigravity_job",
+                        {"job_id": job_id, "wait_seconds": 15},
+                    )
+                ).content[0].text
+            )
+            assert finished["ok"] is True
+            assert finished["status"] == "completed"
+            assert finished["reply"] == "Rendered pitch.mp4 successfully."
+            assert finished["session_id"] == "video-sess-1"
+            assert any("pitch.mp4" in p for p in finished["created_files"])
+            assert finished["tool_calls"][0]["name"] == "write_to_file"
+
+    # Verify persistent run log in SQLite bridge.db
+    store = BridgeStore(db_path=db_path)
+    logged = store.get_run(job_id)
+    assert logged is not None
+    assert logged["status"] == "completed"
+    assert logged["exit_code"] == 0
+    assert logged["duration_ms"] >= 1000
+
+
+@pytest.mark.asyncio
+async def test_detached_background_job_can_be_cancelled(tmp_path: Path) -> None:
+    db_path = tmp_path / "cancel.db"
+    hanging_agy = tmp_path / "hang_agy.py"
+    hanging_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import time\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    hanging_agy.chmod(0o755)
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "cowork_antigravity_connector.server",
+            "--client",
+            "claude_cowork",
+            "--db",
+            str(db_path),
+        ],
+        env={**dict(os.environ), "ANTIGRAVITY_CLI_CMD": str(hanging_agy)},
+    )
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            started = json.loads(
+                (
+                    await session.call_tool(
+                        "ask_antigravity", {"prompt": "hang", "wait_seconds": 0}
+                    )
+                ).content[0].text
+            )
+            assert started["status"] == "running"
+            cancelled = json.loads(
+                (
+                    await session.call_tool(
+                        "check_antigravity_job",
+                        {"job_id": started["job_id"], "cancel": True},
+                    )
+                ).content[0].text
+            )
+            assert cancelled["status"] == "cancelled"
+            assert cancelled["ok"] is False
 
 
 @pytest.mark.asyncio
