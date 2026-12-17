@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cowork-antigravity-connector"
+version = "0.1.0"
+description = "Bidirectional local MCP hub connecting Claude Cowork and Google Antigravity."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0.0",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+antigravity = [
+    "google-antigravity",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+cowork-antigravity-bridge = "cowork_antigravity_connector.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cowork_antigravity_connector"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cowork-bridge": {
+      "command": "/ABSOLUTE/PATH/TO/cowork-antigravity-connector/.venv/bin/cowork-antigravity-bridge",
+      "args": [
+        "--client",
+        "antigravity"
+      ]
+    }
+  }
+}
