@@ -107,7 +107,9 @@ def create_server(
                 "ok": res.ok,
                 "reply": res.output,
                 "session_id": res.session_id,
+                "workspace_path": res.workspace_path,
                 "backend": res.backend,
+                "diagnostics": res.diagnostics,
                 "error": res.error,
             }
 
@@ -156,7 +158,9 @@ def create_server(
                 "ok": res.ok,
                 "reply": res.output,
                 "session_id": res.session_id,
+                "workspace_path": res.workspace_path,
                 "backend": res.backend,
+                "diagnostics": res.diagnostics,
                 "error": res.error,
             }
 

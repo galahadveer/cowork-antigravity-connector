@@ -125,6 +125,46 @@ async def test_antigravity_cli_runner(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+async def test_cli_empty_output_json_error_and_home_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Exit 0 with empty stdout + stderr notice MUST fail loudly instead of returning ok=True
+    silent_cli = tmp_path / "silent_agy.py"
+    silent_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "print('Permission denied: run_command requires approval', file=sys.stderr)\n",
+        encoding="utf-8",
+    )
+    silent_cli.chmod(0o755)
+    monkeypatch.setenv("ANTIGRAVITY_CLI_CMD", str(silent_cli))
+    monkeypatch.delenv("ANTIGRAVITY_CLI_ARGS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CLI_READONLY_ARGS", raising=False)
+
+    res = await run_via_cli("make a video")
+    assert res.ok is False
+    assert res.workspace_path == str(Path.home().resolve())
+    assert "Permission denied" in (res.diagnostics or "")
+    assert "empty reply" in (res.error or "").lower()
+
+    # 2. JSON error envelope MUST fail loudly even if exit code is 0
+    err_json_cli = tmp_path / "err_json_agy.py"
+    err_json_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'status': 'error', 'error': 'Authentication required', 'conversation_id': 'c1'}))\n",
+        encoding="utf-8",
+    )
+    err_json_cli.chmod(0o755)
+    monkeypatch.setenv("ANTIGRAVITY_CLI_CMD", str(err_json_cli))
+
+    err_res = await run_via_cli("hello")
+    assert err_res.ok is False
+    assert err_res.session_id == "c1"
+    assert "Authentication required" in (err_res.error or "")
+
+
+@pytest.mark.asyncio
 async def test_claude_cli_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude = tmp_path / "fake_claude.py"
     fake_claude.write_text(

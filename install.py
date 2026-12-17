@@ -38,6 +38,7 @@ def _common_bin_dirs() -> list[Path]:
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
         home / ".local" / "bin",
+        home / ".gemini" / "bin",
         home / ".antigravity" / "bin",
         home / ".gemini" / "antigravity" / "bin",
         home / ".claude" / "local",

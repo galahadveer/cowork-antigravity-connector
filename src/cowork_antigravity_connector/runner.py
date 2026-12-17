@@ -4,11 +4,11 @@ Allows each AI to spawn a fresh session of the other in plain English and
 return the reply directly inside the current chat — no queues or bridge steps.
 
 Antigravity backends (called when Claude invokes `ask_antigravity`):
-1. `agy` CLI headless mode (`agy -p ...`) — uses your signed-in Antigravity account
+1. `agy` CLI headless mode (`agy -p ... --output-format json`) — uses your signed-in Antigravity account
 2. `google-antigravity` Python SDK (`pip install google-antigravity` + `GEMINI_API_KEY`)
 
 Claude backends (called when Antigravity invokes `ask_claude`):
-1. `claude` CLI headless mode (`claude -p ...`) — uses your signed-in Claude subscription
+1. `claude` CLI headless mode (`claude -p ... --output-format json`) — uses your signed-in Claude subscription
 2. Anthropic Messages API fallback (`ANTHROPIC_API_KEY`)
 
 Write access
@@ -40,9 +40,12 @@ from pathlib import Path
 from typing import Any
 
 MAX_TIMEOUT_SECONDS = 1800
+MAX_DIAGNOSTICS_CHARS = 2000
 DEFAULT_CLAUDE_API_MODEL = "claude-sonnet-5-5"
+DEFAULT_AGY_ARGS = "--output-format json -p"
 DEFAULT_AGY_READONLY_ARGS = "--mode=plan"
 DEFAULT_AGY_WRITE_ARGS = "--mode=auto"
+DEFAULT_CLAUDE_ARGS = "-p --output-format json"
 DEFAULT_CLAUDE_READONLY_ARGS = "--permission-mode plan"
 DEFAULT_CLAUDE_WRITE_ARGS = "--permission-mode acceptEdits"
 
@@ -53,6 +56,8 @@ class RunResult:
     backend: str
     output: str
     session_id: str | None = None
+    workspace_path: str | None = None
+    diagnostics: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
@@ -70,6 +75,37 @@ def _clamp_timeout(timeout_seconds: int) -> int:
     return max(1, min(int(timeout_seconds), MAX_TIMEOUT_SECONDS))
 
 
+def _trim_diagnostics(text: str) -> str | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= MAX_DIAGNOSTICS_CHARS:
+        return cleaned
+    return "...(truncated)...\n" + cleaned[-MAX_DIAGNOSTICS_CHARS:]
+
+
+def _resolve_cwd(workspace_path: str | None) -> tuple[str | None, str | None]:
+    """Resolve working directory for CLI subprocesses.
+
+    GUI apps on macOS (like Claude Desktop) launch MCP stdio servers with
+    cwd='/' (the read-only root filesystem). Defaulting to $BRIDGE_DEFAULT_WORKSPACE
+    or the user's home directory prevents CLIs from running in '/'.
+    """
+    if workspace_path:
+        resolved = Path(workspace_path).expanduser().resolve()
+        if not resolved.is_dir():
+            return None, f"workspace_path does not exist or is not a directory: {workspace_path}"
+        return str(resolved), None
+
+    env_default = os.environ.get("BRIDGE_DEFAULT_WORKSPACE", "").strip()
+    if env_default:
+        resolved = Path(env_default).expanduser().resolve()
+        if resolved.is_dir():
+            return str(resolved), None
+
+    return str(Path.home().resolve()), None
+
+
 def _common_bin_dirs() -> list[Path]:
     """Common CLI directories missed by minimal macOS/Linux/Windows GUI app PATHs."""
     home = Path.home()
@@ -77,6 +113,7 @@ def _common_bin_dirs() -> list[Path]:
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
         home / ".local" / "bin",
+        home / ".gemini" / "bin",
         home / ".antigravity" / "bin",
         home / ".gemini" / "antigravity" / "bin",
         home / ".claude" / "local",
@@ -110,7 +147,6 @@ def find_binary(name_or_path: str) -> str | None:
     if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
         return str(candidate_path.resolve())
 
-    # If the user passed a bare command name, search common GUI-missed locations.
     if os.sep not in name_or_path and (os.altsep is None or os.altsep not in name_or_path):
         names = [name_or_path]
         if platform.system() == "Windows" and not name_or_path.lower().endswith((".exe", ".cmd")):
@@ -153,31 +189,58 @@ async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-def _parse_cli_json_output(raw_stdout: str) -> tuple[str, str | None]:
-    """Extract (text, session_id) from CLI `--output-format json` output, with text fallback."""
+def _parse_cli_json_output(raw_stdout: str) -> tuple[str, str | None, str | None]:
+    """Extract (text, session_id, json_error) from CLI JSON output, with plain-text fallback."""
     stripped = raw_stdout.strip()
     if not stripped:
-        return "", None
+        return "", None, None
+
+    parsed: Any = None
     try:
         parsed = json.loads(stripped)
     except json.JSONDecodeError:
-        return stripped, None
+        # Handle CLIs that emit extra log lines before a trailing JSON object
+        for line in reversed(stripped.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    break
+                except json.JSONDecodeError:
+                    continue
+        if parsed is None:
+            return stripped, None, None
 
     if isinstance(parsed, dict):
+        session_id = (
+            parsed.get("session_id")
+            or parsed.get("conversation_id")
+            or parsed.get("conversationId")
+        )
+        sid = str(session_id) if session_id else None
+
+        err_val = parsed.get("error")
+        is_error = bool(parsed.get("is_error")) or parsed.get("status") in ("error", "failed")
+        json_error: str | None = None
+        if err_val:
+            if isinstance(err_val, dict):
+                json_error = str(err_val.get("message") or err_val)
+            else:
+                json_error = str(err_val)
+        elif is_error:
+            json_error = str(parsed.get("result") or parsed.get("response") or "CLI reported an error")
+
         text = (
             parsed.get("result")
             or parsed.get("response")
             or parsed.get("output")
             or parsed.get("text")
         )
-        session_id = (
-            parsed.get("session_id")
-            or parsed.get("conversation_id")
-            or parsed.get("conversationId")
-        )
         if isinstance(text, str):
-            return text.strip(), str(session_id) if session_id else None
-    return stripped, None
+            return text.strip(), sid, json_error
+        return "", sid, json_error
+
+    return stripped, None, None
 
 
 # ----------------------------------------------------------------------
@@ -324,19 +387,11 @@ async def run_via_cli(
             ),
         )
 
-    cwd: str | None = None
-    if workspace_path:
-        resolved = Path(workspace_path).expanduser().resolve()
-        if not resolved.is_dir():
-            return RunResult(
-                ok=False,
-                backend="cli",
-                output="",
-                error=f"workspace_path does not exist or is not a directory: {workspace_path}",
-            )
-        cwd = str(resolved)
+    cwd, cwd_err = _resolve_cwd(workspace_path)
+    if cwd_err:
+        return RunResult(ok=False, backend="cli", output="", error=cwd_err)
 
-    base_args = shlex.split(os.environ.get("ANTIGRAVITY_CLI_ARGS", "-p"))
+    base_args = shlex.split(os.environ.get("ANTIGRAVITY_CLI_ARGS", DEFAULT_AGY_ARGS))
     if allow_writes:
         write_raw = os.environ.get("ANTIGRAVITY_CLI_WRITE_ARGS", DEFAULT_AGY_WRITE_ARGS).strip()
         mode_args = shlex.split(write_raw) if write_raw else []
@@ -349,6 +404,7 @@ async def run_via_cli(
                 ok=False,
                 backend="cli",
                 output="",
+                workspace_path=cwd,
                 error=(
                     "Refusing a read-only CLI run: ANTIGRAVITY_CLI_READONLY_ARGS is empty. "
                     "Set it (default '--mode=plan') or call again with allow_writes=true."
@@ -377,7 +433,8 @@ async def run_via_cli(
             ok=False,
             backend="cli",
             output="",
-            error=f"Failed to run Antigravity CLI: {exc}",
+            workspace_path=cwd,
+            error=f"Failed to run Antigravity CLI ({cli_path}): {exc}",
         )
 
     try:
@@ -388,21 +445,55 @@ async def run_via_cli(
             ok=False,
             backend="cli",
             output="",
+            workspace_path=cwd,
             error=f"Antigravity CLI timed out after {timeout}s.",
         )
 
     raw_out = stdout.decode("utf-8", errors="replace").strip()
     err_text = stderr.decode("utf-8", errors="replace").strip()
-    out_text, session_id = _parse_cli_json_output(raw_out)
-    if proc.returncode != 0:
+    diagnostics = _trim_diagnostics(err_text)
+    out_text, session_id, json_error = _parse_cli_json_output(raw_out)
+
+    if proc.returncode != 0 or json_error:
         return RunResult(
             ok=False,
             backend="cli",
             output=out_text,
             session_id=session_id,
-            error=err_text or out_text or f"Antigravity CLI exited with status {proc.returncode}",
+            workspace_path=cwd,
+            diagnostics=diagnostics,
+            error=(
+                json_error
+                or diagnostics
+                or out_text
+                or f"Antigravity CLI ({cli_path}) exited with status {proc.returncode}"
+            ),
         )
-    return RunResult(ok=True, backend="cli", output=out_text, session_id=session_id)
+
+    if not out_text:
+        detail = f" stderr: {diagnostics}" if diagnostics else " (no stdout or stderr produced)"
+        return RunResult(
+            ok=False,
+            backend="cli",
+            output="",
+            session_id=session_id,
+            workspace_path=cwd,
+            diagnostics=diagnostics,
+            error=(
+                f"Antigravity CLI ({cli_path}) exited 0 with an empty reply.{detail} "
+                "Verify `agy -p \"hello\"` works in Terminal and check that `agy` points to the "
+                "Antigravity CLI (not a GUI launcher) and is signed in."
+            ),
+        )
+
+    return RunResult(
+        ok=True,
+        backend="cli",
+        output=out_text,
+        session_id=session_id,
+        workspace_path=cwd,
+        diagnostics=diagnostics,
+    )
 
 
 async def run_antigravity(
@@ -447,8 +538,6 @@ async def run_antigravity(
     if mode == "cli":
         return await _cli()
 
-    # auto: prefer CLI (works with your signed-in Antigravity subscription,
-    # supports workspaces & conversation continuation); fall back to SDK.
     backends = detect_backends()
     if backends["cli_ready"]:
         return await _cli()
@@ -514,19 +603,11 @@ async def run_claude_via_cli(
             ),
         )
 
-    cwd: str | None = None
-    if workspace_path:
-        resolved = Path(workspace_path).expanduser().resolve()
-        if not resolved.is_dir():
-            return RunResult(
-                ok=False,
-                backend="claude_cli",
-                output="",
-                error=f"workspace_path does not exist or is not a directory: {workspace_path}",
-            )
-        cwd = str(resolved)
+    cwd, cwd_err = _resolve_cwd(workspace_path)
+    if cwd_err:
+        return RunResult(ok=False, backend="claude_cli", output="", error=cwd_err)
 
-    base_args = shlex.split(os.environ.get("CLAUDE_CLI_ARGS", "-p --output-format json"))
+    base_args = shlex.split(os.environ.get("CLAUDE_CLI_ARGS", DEFAULT_CLAUDE_ARGS))
     if allow_writes:
         write_raw = os.environ.get("CLAUDE_CLI_WRITE_ARGS", DEFAULT_CLAUDE_WRITE_ARGS).strip()
         mode_args = shlex.split(write_raw) if write_raw else []
@@ -539,6 +620,7 @@ async def run_claude_via_cli(
                 ok=False,
                 backend="claude_cli",
                 output="",
+                workspace_path=cwd,
                 error=(
                     "Refusing a read-only Claude CLI run: CLAUDE_CLI_READONLY_ARGS is empty. "
                     "Set it (default '--permission-mode plan') or call again with allow_writes=true."
@@ -567,7 +649,8 @@ async def run_claude_via_cli(
             ok=False,
             backend="claude_cli",
             output="",
-            error=f"Failed to run Claude CLI: {exc}",
+            workspace_path=cwd,
+            error=f"Failed to run Claude CLI ({cli_path}): {exc}",
         )
 
     try:
@@ -578,21 +661,54 @@ async def run_claude_via_cli(
             ok=False,
             backend="claude_cli",
             output="",
+            workspace_path=cwd,
             error=f"Claude CLI timed out after {timeout}s.",
         )
 
     raw_out = stdout.decode("utf-8", errors="replace").strip()
     err_text = stderr.decode("utf-8", errors="replace").strip()
-    out_text, session_id = _parse_cli_json_output(raw_out)
-    if proc.returncode != 0:
+    diagnostics = _trim_diagnostics(err_text)
+    out_text, session_id, json_error = _parse_cli_json_output(raw_out)
+
+    if proc.returncode != 0 or json_error:
         return RunResult(
             ok=False,
             backend="claude_cli",
             output=out_text,
             session_id=session_id,
-            error=err_text or out_text or f"Claude CLI exited with status {proc.returncode}",
+            workspace_path=cwd,
+            diagnostics=diagnostics,
+            error=(
+                json_error
+                or diagnostics
+                or out_text
+                or f"Claude CLI ({cli_path}) exited with status {proc.returncode}"
+            ),
         )
-    return RunResult(ok=True, backend="claude_cli", output=out_text, session_id=session_id)
+
+    if not out_text:
+        detail = f" stderr: {diagnostics}" if diagnostics else " (no stdout or stderr produced)"
+        return RunResult(
+            ok=False,
+            backend="claude_cli",
+            output="",
+            session_id=session_id,
+            workspace_path=cwd,
+            diagnostics=diagnostics,
+            error=(
+                f"Claude CLI ({cli_path}) exited 0 with an empty reply.{detail} "
+                "Verify `claude -p \"hello\"` works in Terminal and is signed in."
+            ),
+        )
+
+    return RunResult(
+        ok=True,
+        backend="claude_cli",
+        output=out_text,
+        session_id=session_id,
+        workspace_path=cwd,
+        diagnostics=diagnostics,
+    )
 
 
 async def run_claude_via_api(
@@ -722,8 +838,6 @@ async def run_claude(
             timeout_seconds=timeout_seconds,
         )
 
-    # auto: prefer Claude CLI (uses your Claude Pro/Max/Team subscription + local files);
-    # fall back to Anthropic API when ANTHROPIC_API_KEY is set.
     backends = detect_claude_backends()
     if backends["cli_ready"]:
         return await run_claude_via_cli(
