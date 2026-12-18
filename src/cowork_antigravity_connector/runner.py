@@ -275,13 +275,24 @@ async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
 def _extract_error(obj: dict[str, Any]) -> str | None:
     err_val = obj.get("error")
     status = str(obj.get("status") or "").lower()
-    is_error = bool(obj.get("is_error")) or status in ("error", "failed")
+    is_error = bool(obj.get("is_error")) or status in (
+        "error",
+        "failed",
+        "canceled",
+        "cancelled",
+        "interrupted",
+        "invalid",
+    )
     if err_val:
         if isinstance(err_val, dict):
             return str(err_val.get("message") or err_val)
         return str(err_val)
     if is_error:
-        return str(obj.get("result") or obj.get("response") or obj.get("message") or "CLI reported an error")
+        for key in ("result", "response", "message"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return f"CLI reported status {status!r}" if status else "CLI reported an error"
     return None
 
 
@@ -295,16 +306,23 @@ def _extract_session_id(obj: dict[str, Any]) -> str | None:
     return str(sid) if sid else None
 
 
+def _first_str(obj: dict[str, Any], *keys: str) -> str | None:
+    for k in keys:
+        val = obj.get(k)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def parse_cli_output(raw_stdout: str) -> ParsedCliOutput:
     """Parse stdout from `agy` or `claude` in `stream-json`, `json`, or plain `text` mode.
 
-    For `stream-json` (NDJSON), aggregates:
-    - `conversation_id` / `session_id` from `init`, `system`, or `result` events
-    - `text_delta` / `agent_response` / `assistant` message chunks (so even if a
-      tool-using run emits an empty final `result.response`, intermediate response
-      text is recovered cleanly)
-    - Tool call records (`tool_info` in `agy`, `tool_use` blocks in `claude`)
-    - Terminal `result` response and any structured errors
+    Handles both the official nested `agy --output-format stream-json` schema:
+      - `{"event": "init", "init": {"conversation_id": "..."}}`
+      - `{"event": "step_update", "step_update": {"step_type": ..., "state": ..., "text_delta": ..., "tool_name": ..., "tool_info": ...}}`
+      - `{"event": "result", "result": {"conversation_id": "...", "status": "SUCCESS", "response": "..."}}`
+    as well as flat NDJSON, single JSON envelopes (`agy/claude --output-format json`),
+    and plain text output.
     """
     stripped = raw_stdout.strip()
     if not stripped:
@@ -316,8 +334,8 @@ def parse_cli_output(raw_stdout: str) -> ParsedCliOutput:
     except json.JSONDecodeError:
         single = None
 
+    non_json_lines: list[str] = []
     if isinstance(single, dict):
-        # Single JSON line might also be a stream event (e.g. while job is still running!)
         if single.get("event") in ("init", "step_update", "result") or single.get("type") in (
             "system",
             "assistant",
@@ -327,21 +345,11 @@ def parse_cli_output(raw_stdout: str) -> ParsedCliOutput:
         else:
             sid = _extract_session_id(single)
             err = _extract_error(single)
-            text = (
-                single.get("result")
-                or single.get("response")
-                or single.get("output")
-                or single.get("text")
-            )
-            return ParsedCliOutput(
-                text=text.strip() if isinstance(text, str) else "",
-                session_id=sid,
-                error=err,
-            )
+            text = _first_str(single, "result", "response", "output", "text") or ""
+            return ParsedCliOutput(text=text, session_id=sid, error=err)
     else:
         # 2. Try NDJSON (`stream-json`) line by line
         objects = []
-        non_json_lines: list[str] = []
         for line in stripped.splitlines():
             s = line.strip()
             if not s:
@@ -368,64 +376,93 @@ def parse_cli_output(raw_stdout: str) -> ParsedCliOutput:
     seen_tools: set[str] = set()
 
     for obj in objects:
-        sid = _extract_session_id(obj)
+        event = str(obj.get("event") or obj.get("type") or "").lower()
+        # Unwrap nested payload under the event key (agy stream-json nests init/step_update/result)
+        nested = obj.get(event)
+        payload: dict[str, Any] = nested if isinstance(nested, dict) else obj
+
+        sid = _extract_session_id(payload) or _extract_session_id(obj)
         if sid and not session_id:
             session_id = sid
 
-        event = str(obj.get("event") or obj.get("type") or "").lower()
-
-        # agy stream-json: `result` event OR claude stream-json: `result` event
-        if event == "result" or ("response" in obj and event != "step_update"):
-            err = _extract_error(obj)
-            if err:
-                final_error = err
-            resp_text = obj.get("response") or obj.get("result") or obj.get("output")
-            if isinstance(resp_text, str) and resp_text.strip():
-                final_text = resp_text.strip()
+        if event in ("init", "system"):
             continue
 
-        # agy stream-json: `step_update` events
-        if event == "step_update" or "tool_info" in obj or "text_delta" in obj or "step" in obj:
-            step_obj = obj.get("step") if isinstance(obj.get("step"), dict) else obj
+        # Terminal `result` event (agy nested `result` dict or flat claude `result` string)
+        if event == "result" or ("response" in payload and event != "step_update"):
+            err = _extract_error(payload) or _extract_error(obj)
+            if not err:
+                term_status = str(payload.get("status") or obj.get("status") or "").lower()
+                if term_status in ("waiting", "running"):
+                    err = f"Antigravity ended in non-terminal status {term_status!r} (likely waiting on input or approval)"
+            if err:
+                final_error = err
+            resp_text = _first_str(payload, "response", "result", "output", "text") or _first_str(
+                obj, "response", "result", "output", "text"
+            )
+            if resp_text:
+                final_text = resp_text
+            continue
+
+        # `step_update` event (nested under obj["step_update"] in agy stream-json, or flat)
+        if (
+            event == "step_update"
+            or isinstance(obj.get("step_update"), dict)
+            or "tool_info" in payload
+            or "tool_name" in payload
+            or "text_delta" in payload
+            or "step" in payload
+        ):
+            step_obj = (
+                obj["step_update"]
+                if isinstance(obj.get("step_update"), dict)
+                else (payload["step"] if isinstance(payload.get("step"), dict) else payload)
+            )
+            step_sid = _extract_session_id(step_obj)
+            if step_sid and not session_id:
+                session_id = step_sid
 
             # Collect tool calls & any tool errors
-            tool_info = obj.get("tool_info") or step_obj.get("tool_info")
-            if isinstance(tool_info, dict):
-                t_name = str(tool_info.get("name") or "tool")
-                t_err = tool_info.get("error")
-                t_status = str(obj.get("status") or step_obj.get("status") or "").lower()
-                tool_key = f"{obj.get('step_index', obj.get('id', len(tool_calls)))}:{t_name}:{t_status}"
+            tool_info = step_obj.get("tool_info")
+            t_name = (
+                (tool_info.get("name") if isinstance(tool_info, dict) else None)
+                or step_obj.get("tool_name")
+            )
+            if t_name:
+                t_state = str(step_obj.get("state") or step_obj.get("status") or "").lower()
+                t_err = tool_info.get("error") if isinstance(tool_info, dict) else None
+                step_idx = step_obj.get("step_index", step_obj.get("id", len(tool_calls)))
+                tool_key = f"{step_idx}:{t_name}:{t_state}"
                 if tool_key not in seen_tools:
                     seen_tools.add(tool_key)
-                    entry: dict[str, Any] = {"name": t_name}
-                    if t_status:
-                        entry["status"] = t_status
+                    entry: dict[str, Any] = {"name": str(t_name)}
+                    if t_state:
+                        entry["state"] = t_state
                     if t_err:
                         entry["error"] = (
                             t_err.get("message") if isinstance(t_err, dict) else str(t_err)
                         )
                     tool_calls.append(entry)
 
-            # Collect streaming text deltas and DONE agent_response payloads
-            delta = obj.get("text_delta") or step_obj.get("text_delta")
+            # Collect incremental text_delta chunks (preserve exact whitespace/newlines!)
+            delta = step_obj.get("text_delta")
             if isinstance(delta, str) and delta:
                 delta_chunks.append(delta)
 
-            step_type = str(obj.get("step_type") or step_obj.get("type") or "").lower()
-            step_status = str(obj.get("status") or step_obj.get("status") or "").upper()
-            if "agent_response" in step_type or "response" in step_type:
-                resp = (
-                    obj.get("response")
-                    or obj.get("text")
-                    or obj.get("content")
-                    or step_obj.get("response")
-                    or step_obj.get("text")
-                    or step_obj.get("content")
-                )
-                if isinstance(resp, str) and resp.strip() and step_status in ("DONE", "COMPLETED", ""):
-                    done_responses.append(resp.strip())
+            # Collect full text on DONE agent_response steps if provided
+            step_type = str(step_obj.get("step_type") or step_obj.get("type") or "").lower()
+            step_state = str(step_obj.get("state") or step_obj.get("status") or "").upper()
+            agent_resp_obj = step_obj.get("agent_response")
+            if isinstance(agent_resp_obj, dict):
+                resp = _first_str(agent_resp_obj, "response", "text", "content")
+                if resp and step_state in ("DONE", "COMPLETED", ""):
+                    done_responses.append(resp)
+            elif "agent_response" in step_type or "response" in step_type:
+                resp = _first_str(step_obj, "response", "text", "content")
+                if resp and step_state in ("DONE", "COMPLETED", ""):
+                    done_responses.append(resp)
 
-            err = _extract_error(obj)
+            err = _extract_error(step_obj)
             if err and not final_error:
                 final_error = err
             continue
@@ -444,7 +481,7 @@ def parse_cli_output(raw_stdout: str) -> ParsedCliOutput:
             continue
 
         # Generic JSON error line
-        err = _extract_error(obj)
+        err = _extract_error(payload) or _extract_error(obj)
         if err and not final_error:
             final_error = err
 
@@ -453,6 +490,8 @@ def parse_cli_output(raw_stdout: str) -> ParsedCliOutput:
         text = "\n\n".join(dict.fromkeys(r for r in done_responses if r)).strip()
     if not text and delta_chunks:
         text = "".join(delta_chunks).strip()
+    if not text and non_json_lines:
+        text = "\n".join(non_json_lines).strip()
 
     return ParsedCliOutput(
         text=text,
@@ -1012,7 +1051,12 @@ async def run_via_cli(
         )
 
     if not parsed.text:
-        detail = f" stderr: {diagnostics}" if diagnostics else " (no stdout or stderr produced)"
+        stdout_hint = (
+            f" stdout ({len(raw_out)} bytes, tail): {trim_diagnostics(raw_out[-800:])}"
+            if raw_out
+            else " stdout: empty"
+        )
+        stderr_hint = f" stderr: {diagnostics}" if diagnostics else " stderr: empty"
         return RunResult(
             ok=False,
             backend="cli",
@@ -1022,7 +1066,7 @@ async def run_via_cli(
             diagnostics=diagnostics,
             tool_calls=parsed.tool_calls,
             error=(
-                f"Antigravity CLI ({cli_path}) exited 0 with an empty reply.{detail}"
+                f"Antigravity CLI ({cli_path}) exited 0 with an empty reply.{stdout_hint};{stderr_hint}"
             ),
         )
 
@@ -1201,7 +1245,12 @@ async def run_claude_via_cli(
         )
 
     if not parsed.text:
-        detail = f" stderr: {diagnostics}" if diagnostics else " (no stdout or stderr produced)"
+        stdout_hint = (
+            f" stdout ({len(raw_out)} bytes, tail): {trim_diagnostics(raw_out[-800:])}"
+            if raw_out
+            else " stdout: empty"
+        )
+        stderr_hint = f" stderr: {diagnostics}" if diagnostics else " stderr: empty"
         return RunResult(
             ok=False,
             backend="claude_cli",
@@ -1210,7 +1259,7 @@ async def run_claude_via_cli(
             workspace_path=cwd,
             diagnostics=diagnostics,
             tool_calls=parsed.tool_calls,
-            error=f"Claude CLI ({cli_path}) exited 0 with an empty reply.{detail}",
+            error=f"Claude CLI ({cli_path}) exited 0 with an empty reply.{stdout_hint};{stderr_hint}",
         )
 
     return RunResult(

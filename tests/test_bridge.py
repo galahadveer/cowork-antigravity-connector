@@ -345,6 +345,82 @@ def test_parse_agy_stream_json_tool_using_runs() -> None:
     assert parsed.error is None
 
 
+def test_parse_official_nested_agy_stream_json() -> None:
+    """Verify exact nested payload keys from agy --output-format stream-json docs."""
+    from cowork_antigravity_connector.runner import parse_cli_output
+
+    ndjson = "\n".join(
+        [
+            json.dumps({"event": "init", "init": {"conversation_id": "nested-conv-7"}}),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "nested-conv-7",
+                        "step_index": 0,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "find_by_name",
+                        "tool_info": {"name": "find_by_name", "parameters": {"pattern": "*"}},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "nested-conv-7",
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "agent_response",
+                        "text_delta": "Hello ",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": "nested-conv-7",
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "agent_response",
+                        "text_delta": "world!",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "nested-conv-7",
+                        "status": "SUCCESS",
+                        "response": "Hello world! Full summary here.",
+                    },
+                }
+            ),
+        ]
+    )
+    parsed = parse_cli_output(ndjson)
+    assert parsed.session_id == "nested-conv-7"
+    assert parsed.text == "Hello world! Full summary here."
+    assert len(parsed.tool_calls) == 1
+    assert parsed.tool_calls[0]["name"] == "find_by_name"
+    assert parsed.error is None
+
+    # Also verify non-terminal WAITING result reports a clear error
+    waiting = json.dumps(
+        {
+            "event": "result",
+            "result": {"conversation_id": "nested-conv-8", "status": "WAITING", "response": ""},
+        }
+    )
+    parsed_wait = parse_cli_output(waiting)
+    assert parsed_wait.session_id == "nested-conv-8"
+    assert parsed_wait.error is not None
+    assert "waiting" in parsed_wait.error.lower()
+
+
 @pytest.mark.asyncio
 async def test_direct_plain_english_mcp_both_directions(tmp_path: Path) -> None:
     """Verify default direct mode exposes clean ask_* + check_*_job tools and logs runs."""

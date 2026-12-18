@@ -145,9 +145,15 @@ def execute_job(db_path: str, job_id: str, max_runtime: int) -> int:
             if parsed.tool_calls:
                 names = ", ".join(tc.get("name", "tool") for tc in parsed.tool_calls[:10])
                 tool_summary = f" Tools called: [{names}]."
-            stderr_hint = f" stderr: {diagnostics}" if diagnostics else " (no stdout or stderr produced)"
+            if raw_out.strip():
+                stdout_preview = trim_diagnostics(raw_out.strip()[-800:])
+                stdout_hint = f" stdout ({len(raw_out)} bytes, tail): {stdout_preview}"
+            else:
+                stdout_hint = " stdout: empty"
+            stderr_hint = f" stderr: {diagnostics}" if diagnostics else " stderr: empty"
             error = (
-                f"CLI ({cmd[0]}) exited 0 with an empty reply.{tool_summary}{stderr_hint} "
+                f"CLI ({cmd[0]}) exited 0 with an empty reply.{tool_summary}"
+                f"{stdout_hint};{stderr_hint}. "
                 f"Check full logs at {stdout_path} and {stderr_path}."
             )
     else:
